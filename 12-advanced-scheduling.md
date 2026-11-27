@@ -69,6 +69,15 @@ For `preferred`, each matching term contributes its `weight` (1-100) to a per-no
 - `topologyKey: kubernetes.io/hostname` → togetherness domain is a single node.
 - `topologyKey: topology.kubernetes.io/zone` → togetherness domain is an entire AZ (any node with the same zone label counts as "together").
 
+`topologyKey` isn't restricted to a fixed enum — it's just the name of any label present on your nodes, so the scheduler can group by whatever label you point it at. The standard, well-known ones:
+
+- **`kubernetes.io/hostname`** — per-node (the tightest domain).
+- **`topology.kubernetes.io/zone`** — per availability zone.
+- **`topology.kubernetes.io/region`** — per region (coarser than zone; rare to need this for pod scheduling since most clusters live in one region, but relevant for multi-region clusters).
+- **`failure-domain.beta.kubernetes.io/zone`** / **`failure-domain.beta.kubernetes.io/region`** — deprecated predecessors of the two above, still seen on older clusters/node pools; prefer the `topology.kubernetes.io/*` versions for anything new.
+- **Cloud CSI-specific topology labels** (e.g. `topology.ebs.csi.aws.com/zone`) — used more for volume topology/`WaitForFirstConsumer` StorageClasses than pod affinity, but technically usable as a `topologyKey` too.
+- **Any custom node label you've applied yourself** (e.g. `rack`, `node-type`, `datacenter-row`) — since `topologyKey` just groups nodes by a label's value, a custom label works identically to a built-in one, as long as it's actually set consistently on your nodes.
+
 **Spread Deployment replicas across AZs (anti-affinity):**
 
 ```yaml
@@ -142,7 +151,16 @@ This is a poor-man's sidecar pattern for teams not using native sidecar containe
 
 ## 2. Taints and Tolerations
 
-Taints go on nodes; tolerations go on pods. A taint says "don't put things here unless they tolerate this." A toleration says "I can live with this taint" — it does **not** attract the pod to the tainted node, it only removes a repulsion. This is the second most common junior mistake: adding a toleration to a pod and expecting it to preferentially schedule onto the tainted (e.g. GPU) nodes. It won't — it becomes merely *eligible* to land there, same as every other untainted node in the cluster, unless you also add a `nodeSelector` or `nodeAffinity` pinning it there.
+Taints go on nodes; tolerations go on pods.
+Taint = a "keep out" sign on a node. Toleration = a pod saying "that sign doesn't apply to me."
+
+Example: you have 2 expensive GPU nodes and 10 normal nodes. You don't want random pods (a web server, a cron job) wasting GPU nodes.
+
+1. Taint the GPU node: kubectl taint nodes gpu-node-01 nvidia.com/gpu=present:NoSchedule. Now the scheduler refuses to place any pod there.
+2. Your ML training pod adds a matching toleration. Now it is allowed on that node. Pods without it stay off.
+
+This is the second most common junior mistake: adding a toleration to a pod and expecting it to preferentially schedule onto the tainted (e.g. GPU) nodes. It won't — it becomes merely *eligible* to land there. A toleration only removes the block. It does not attract the pod. A tolerating pod can still land on any normal node. To force it onto the GPU node you also need nodeSelector or nodeAffinity.
+
 
 ### Effects
 
@@ -174,6 +192,8 @@ tolerations:
   effect: "NoExecute"
   tolerationSeconds: 300
 ```
+
+**Matching rules**: a toleration cancels a taint only if key, value (per `operator`) and `effect` all match. `operator` defaults to `Equal` (key and value must match); `Exists` matches any value for that key and must not set `value`. A toleration's `effect` is the taint effect it cancels, not a rule the pod applies: a `NoSchedule` toleration does not tolerate a `NoExecute` taint, so the pod is still blocked (or evicted if already running). Omit `effect` to tolerate that key under all effects. If a node has several taints, the pod must tolerate every one of them.
 
 `tolerationSeconds` is the mechanism behind "give a flaky node 5 minutes before we start evicting its pods" — it's what stops a single missed heartbeat or a brief network blip from triggering a mass pod eviction storm. If you set `tolerationSeconds: 0` (or omit it entirely and only have `NoExecute` without duration) the pod is evicted the instant the taint is applied.
 
@@ -519,7 +539,7 @@ data:
           - RemovePodsViolatingNodeAffinity
 ```
 
-- **RemoveDuplicates** — evicts extra pods of the same ReplicaSet/Job/StatefulSet stacked on the same node, so the replacement can spread onto an under-used node.
+- **RemoveDuplicates** — evicts pods of the same ReplicaSet/Job/StatefulSet from any node holding more than `ceil(replicas / eligible nodes)` of them (e.g. 4 replicas on 3 nodes allows 2 per node, so a 2/1/1 spread is left alone, while 4/0/0 loses 2 pods). Eligible nodes exclude ones the pod couldn't run on anyway (untolerated taints, selector mismatch). The descheduler only evicts; the scheduler picks the replacement's node and may put it back on the same one, so pair this with `topologySpreadConstraints`.
 - **LowNodeUtilization** — moves pods off nodes below `thresholds` (considered "underutilized," candidates to drain toward) and off nodes above `targetThresholds` (considered "overutilized," candidates to relieve) — a bin-packing rebalance.
 - **RemovePodsViolatingTopologySpreadConstraint** — re-checks live topology spread constraints against current pod placement and evicts pods causing skew beyond `maxSkew`, letting the scheduler re-place them correctly.
 - **RemovePodsViolatingNodeAffinity** — catches pods whose node no longer satisfies a `required` node affinity rule that was changed *after* the pod was scheduled (the exact "affinity changed but pod wasn't evicted" gap from section 1) and evicts them so they land somewhere compliant.
