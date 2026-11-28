@@ -128,6 +128,18 @@ kubectl exec mypod -- cat /etc/config/app.conf     # non-interactive, single com
 
 `-it` = allocate a TTY (`-t`) and keep stdin open (`-i`) — needed for an interactive shell, not needed for a single non-interactive command.
 
+**What to check once inside:**
+- **Config:** `env` for injected variables; for mounted ConfigMaps/Secrets, get the real path from `kubectl describe pod mypod` (`Mounts:` and `Volumes:` sections) since it is whatever `volumeMounts[].mountPath` says, then `ls` it (each key is a file). If nothing is mounted, the ConfigMap is injected as env vars (`env`/`envFrom`).
+- **Env vars:** `printenv DB_HOST` prints one variable's value (no `grep` needed; exits non-zero if unset). `env` also runs a child process with extra or overridden variables, without changing the container's own environment: `env LOG_LEVEL=debug ./app` (add `-i` to start with an empty environment). Env vars are fixed at container start, so a ConfigMap edit won't show up until the pod restarts.
+- **DNS and connectivity:** `nslookup my-svc`, `curl -v http://my-svc:8080/health`, `cat /etc/resolv.conf`.
+- **The app:** `curl localhost:<port>` (is it listening?), `ps aux`, `ls`/`cat` on app files and logs on disk.
+- **Resources:** `df -h`, `cat /sys/fs/cgroup/memory.max` (limit) vs `memory.current` (usage).
+
+**Limits:**
+- Slim/distroless images often lack a shell, `curl` or `ps` (`executable file not found`); use `kubectl debug -it mypod --image=busybox --target=<container>` to attach an ephemeral debug container instead.
+- Use `exec` to find the cause, then fix it in the manifest or image. In-container edits vanish on restart and hide config drift.
+- Needs the `pods/exec` RBAC permission, which is effectively shell access to the workload and exposes any Secrets mounted in it. Restrict it in production.
+
 ### port-forward
 
 ```bash
