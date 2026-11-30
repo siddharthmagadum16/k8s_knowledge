@@ -4,6 +4,10 @@
 
 PodSecurityPolicy was removed in 1.25. PSA is a built-in admission controller driven entirely by namespace labels — no separate policy objects, no RBAC binding to a policy resource. This is a downgrade in flexibility (no per-workload exceptions without a separate mutating step) but a huge simplification in failure mode: you can't accidentally leave a cluster with zero policy because no PSP matched, which was the classic PSP footgun.
 
+You turn it on per namespace with labels, choosing one of three levels (privileged, baseline, restricted) and a mode (enforce rejects, warn or audit only report).
+
+**When it runs:** at admission, when the pod create/update request reaches the API server, before the pod is stored in etcd or scheduled (not at container start). Pods already running are not re-checked or evicted if you add or tighten the label later. With a Deployment, the Deployment itself is accepted and the ReplicaSet's pod creation is rejected, so the error shows up in the ReplicaSet events (`kubectl describe rs`) and no pods appear.
+
 ### The three levels
 
 **Privileged** — no restrictions. Exists so you can explicitly opt namespaces (kube-system, CNI/CSI daemonset namespaces, ingress controllers that need host networking) out of policy rather than silently exempting them.
@@ -13,19 +17,22 @@ PodSecurityPolicy was removed in 1.25. PSA is a built-in admission controller dr
 - `spec.hostNetwork`, `spec.hostPID`, `spec.hostIPC` set to true
 - `spec.containers[*].securityContext.privileged: true`
 - `spec.containers[*].securityContext.capabilities.add` containing anything outside an allowed set (it blocks `SYS_ADMIN`, `NET_ADMIN`, `SYS_PTRACE`, etc. — full disallow list is in the k8s PSA spec)
-- `hostPath` volumes are still allowed under Baseline — this trips people up, they assume Baseline is safe against node filesystem access
+- `hostPath` volumes (mounting a node directory into the pod)
+- `hostPort` (a port opened directly on the node)
 - `spec.containers[*].securityContext.procMount` other than `Default`
-- `spec.containers[*].securityContext.allowPrivilegeEscalation` is NOT restricted at Baseline — only Restricted enforces this
-- AppArmor/seccomp annotations, if present, must not be `Unconfined`
+- AppArmor/seccomp profiles, if set, must not be `Unconfined`
+- Custom SELinux options (only a few safe `type` values are allowed)
 - Sysctls are limited to a safe allowlist (`kernel.shm*`, `net.ipv4.ip_local_port_range`, etc.)
 
-**Restricted** — the hardened tier, everything Baseline blocks plus:
+Baseline has no required fields, it only blocks. It does NOT enforce `allowPrivilegeEscalation: false`, `runAsNonRoot` or dropped capabilities; those start at Restricted.
+
+**Restricted** — the hardened tier: everything Baseline blocks, plus these requirements (a mix of required fields, which reject the pod if missing, and forbidden values, which reject it if present):
 
 - `runAsNonRoot: true` required (at pod or container level)
 - `allowPrivilegeEscalation: false` required on every container
 - `capabilities.drop: ["ALL"]` required; only `NET_BIND_SERVICE` may be re-added
 - `seccompProfile.type` must be `RuntimeDefault` or `Localhost` (`Unconfined` rejected, and unset is rejected too — must be explicit)
-- volume types restricted to a safe list — `hostPath`, `gcePersistentDisk`-as-raw-block, and other node-touching volume types are rejected outright (Baseline allows hostPath, Restricted does not)
+- volume types limited to a safe list: `configMap`, `secret`, `emptyDir`, `persistentVolumeClaim`, `projected`, `downwardAPI`, `csi`, `ephemeral`. Anything else is rejected (`hostPath` is already blocked at Baseline; this also rejects in-tree volume types like `nfs` or `gcePersistentDisk`)
 - `runAsUser` cannot be set to `0` anywhere it's specified
 
 Restricted is what you want for application namespaces. Nothing that legitimately needs host access should live there.
@@ -62,7 +69,7 @@ metadata:
     pod-security.kubernetes.io/warn: restricted
 ```
 
-Now nothing is blocked (enforce stays at baseline, existing deploys keep working), but every `kubectl apply`/`create` that would fail Restricted prints a warning to the person applying it, and every existing pod that violates Restricted shows up in the audit log on a schedule (via periodic pod audit, not just at admission — the audit annotation is attached whenever the pod object is evaluated). You grep the audit log for `pod-security.kubernetes.io/audit-violations` over a week, fix the offending workloads one by one, then flip `enforce` to `restricted` once the audit log is clean. This is the only safe way to raise the bar on a namespace nobody has a full inventory of.
+Now nothing is blocked (enforce stays at baseline, existing deploys keep working), but every `kubectl apply`/`create` that would fail Restricted prints a warning to the person applying it, and every create/update of a pod, or of a workload's pod template (Deployment, Job, etc.), that violates Restricted gets a `pod-security.kubernetes.io/audit-violations` annotation in the audit log. There is no periodic scan: an existing pod that nobody touches never appears in the audit log. To list existing violators in one pass, run a server-side dry run, which prints a warning per violating pod and changes nothing: `kubectl label --dry-run=server --overwrite ns payments pod-security.kubernetes.io/enforce=restricted`. Fix the offending workloads' pod templates one by one (the pod is recreated from the template, so editing the pod itself is pointless), grep the audit log for new violations over a week, then flip `enforce` to `restricted` once both the dry run and the audit log are clean. This is the only safe way to raise the bar on a namespace nobody has a full inventory of.
 
 ### Staged rollout across an environment
 
@@ -105,7 +112,7 @@ A cluster-wide default can also be set via the `PodSecurity` admission plugin's 
 
 `runAsNonRoot: true` doesn't set a UID. It tells the kubelet "after resolving the effective UID, reject the pod if that UID is 0." The effective UID resolution order is: container's `securityContext.runAsUser` → pod's `securityContext.runAsUser` → the image's `USER` directive (from the Dockerfile) → root if nothing set.
 
-If you set `runAsNonRoot: true` but don't set `runAsUser`, and the image has no `USER` line (the vast majority of base images, including most official language images before they added non-root variants), the resolved UID is 0 and the pod is rejected at admission with something like:
+If you set `runAsNonRoot: true` but don't set `runAsUser`, and the image has no `USER` line (the vast majority of base images, including most official language images before they added non-root variants), the resolved UID is 0 and the pod is created but the container fails to start (`CreateContainerConfigError`, visible in `kubectl describe pod`) with something like:
 
 ```
 container has runAsNonRoot and image will run as root
@@ -151,6 +158,8 @@ volumes:
 - name: run
   emptyDir: {}
 ```
+
+How the two blocks fit together: `volumes` (pod level) defines what each volume is, `volumeMounts` (container level) says where to attach it, and the `name` links them (a mount naming an undefined volume is rejected). `emptyDir` is scratch space created empty on the node when the pod starts and deleted with the pod. Alternatives that pass Restricted: `emptyDir` with `medium: Memory` (RAM-backed tmpfs, counts against the memory limit), `ephemeral` (per-pod PVC, for larger scratch space), `persistentVolumeClaim` and `csi` (data that outlives the pod), and read-only `configMap`/`secret`/`projected`/`downwardAPI`; avoid `hostPath` (blocked at Baseline) and in-tree types like `nfs` (rejected at Restricted). A mounted volume is writable unless the mount sets `readOnly: true`, since `readOnlyRootFilesystem` covers only the image's own filesystem (ConfigMap, Secret and projected volumes are always read-only).
 
 Test this by running the container locally with `--read-only --tmpfs /tmp` before committing to the manifest — half the CVE-fixing app rebuilds fail this in CI because nobody checked where the app actually writes (session files, npm/pip caches invoked at runtime, etc).
 
