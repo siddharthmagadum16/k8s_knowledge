@@ -461,6 +461,95 @@ Combine with the DNS rule above and the default-deny-all baseline; nothing else 
 
 ## 5. Secrets management maturity ladder
 
+### Pre-read: how a pod gets AWS credentials (IRSA)
+
+Stages 2 and 3 below both lean on this mechanism, so read it first. IRSA (IAM Roles for Service Accounts) lets a pod prove its identity to AWS with a Kubernetes-signed token and get short-lived AWS credentials in exchange. It has two halves: trust wiring that your IaC creates once per cluster and role, and a runtime flow that repeats for every pod.
+
+#### Part 1: the trust wiring (set up once, by IaC)
+
+1. **Cluster OIDC issuer (Kubernetes side).** The API server signs ServiceAccount tokens with a private key. The matching public keys are published at a public OIDC discovery URL, for EKS `https://oidc.eks.<region>.amazonaws.com/id/<CLUSTER_ID>`, which serves two standard endpoints:
+   - `/.well-known/openid-configuration`: metadata about the issuer, including where the keys are.
+   - `/keys`: a JWKS (JSON Web Key Set) holding the cluster's public keys.
+
+   On EKS, AWS hosts this endpoint for you and your IaC only references its URL. On a self-managed cluster you must host it yourself (for example in S3 behind CloudFront).
+2. **IAM OIDC identity provider (AWS side).** Your IaC creates an `aws_iam_openid_connect_provider` resource with the issuer URL (Terraform may still ask for a TLS thumbprint, but AWS now validates the endpoint against its own trusted root CAs, so it is largely vestigial for EKS). This tells AWS: "accept JWTs issued by this cluster URL".
+3. **IAM role trust policy (AWS side).** Your IaC creates the IAM role. Its trust policy accepts the OIDC provider as a federated principal and restricts who may assume the role using two claims from the JWT:
+   - `aud` (audience) must equal `sts.amazonaws.com`.
+   - `sub` (subject) must equal `system:serviceaccount:<NAMESPACE>:<SERVICE_ACCOUNT_NAME>`.
+
+   ```json
+   {
+     "Version": "2012-10-17",
+     "Statement": [{
+       "Effect": "Allow",
+       "Principal": {
+         "Federated": "arn:aws:iam::123456789012:oidc-provider/oidc.eks.ap-south-1.amazonaws.com/id/ABC123"
+       },
+       "Action": "sts:AssumeRoleWithWebIdentity",
+       "Condition": {
+         "StringEquals": {
+           "oidc.eks.ap-south-1.amazonaws.com/id/ABC123:aud": "sts.amazonaws.com",
+           "oidc.eks.ap-south-1.amazonaws.com/id/ABC123:sub": "system:serviceaccount:payments:api"
+         }
+       }
+     }]
+   }
+   ```
+
+   Always keep the `sub` condition, and use `StringEquals`, not `StringLike` with wildcards. Without it, any ServiceAccount in the cluster can assume the role.
+4. **ServiceAccount annotation (Kubernetes side).** The ServiceAccount carries the role's ARN:
+   ```yaml
+   kind: ServiceAccount
+   metadata:
+     name: api
+     namespace: payments
+     annotations:
+       eks.amazonaws.com/role-arn: arn:aws:iam::123456789012:role/payments-api
+   ```
+
+#### Part 2: at pod creation
+
+1. You create a pod that uses `serviceAccountName: api`.
+2. The EKS pod identity webhook, a mutating admission webhook, sees the annotation and edits the pod before it is stored. It adds:
+   - `AWS_ROLE_ARN`: the role from the annotation.
+   - `AWS_WEB_IDENTITY_TOKEN_FILE`: the path `/var/run/secrets/eks.amazonaws.com/serviceaccount/token`.
+   - A projected token volume with audience `sts.amazonaws.com`.
+3. The kubelet asks the API server for a signed JWT for this ServiceAccount (the TokenRequest API) and writes it to that file. Neither the pod nor you ever see a stored Secret.
+
+#### Part 3: at runtime (first AWS call)
+
+1. The AWS SDK's default credential chain finds those two env vars. It reads the token file and calls STS `AssumeRoleWithWebIdentity` with the JWT and the role ARN. This call is unsigned, which is what lets a pod with no AWS credentials bootstrap itself.
+2. STS validates the token in four steps:
+   1. **Inspect the header and payload.** A JWT is only base64url-encoded and signed, not encrypted, so STS can read it directly:
+      - `iss` (issuer): the cluster's OIDC URL.
+      - `kid` (key ID, in the header): which key signed the token.
+      - `sub` (subject): which namespace and ServiceAccount the token was issued to.
+      - `aud` (audience): who the token is meant for.
+      - `exp` (expiration): rejects the token if it has expired.
+   2. **Check the IAM registration.** The `iss` URL must match an OIDC identity provider registered in your AWS account (Part 1, step 2).
+   3. **Fetch the cluster's public key.** STS makes an outbound HTTPS request to `<iss>/.well-known/openid-configuration`, follows the link to the `/keys` (JWKS) endpoint, and takes the public key whose ID matches `kid`.
+   4. **Verify the signature and the trust policy.**
+      - Using the public key, STS confirms the token was signed by your cluster's API server and has not been forged or altered.
+      - It checks the role's trust policy: `sub` (for example `system:serviceaccount:payments:api`) and `aud` must match the conditions.
+3. If both pass, STS returns `AccessKeyId`, `SecretAccessKey`, `SessionToken` and an `Expiration`, about 1 hour by default.
+4. The SDK keeps these in memory only. They are not env vars and not files, and it signs every AWS request with them.
+
+#### Part 4: rotation (two separate layers, nobody rotates by hand)
+
+| Layer | Who rotates | When |
+|---|---|---|
+| JWT in the token file | kubelet | refreshed at about 80% of its lifetime, with no pod restart |
+| `AccessKeyId`, `SecretAccessKey`, `SessionToken` | the SDK | shortly before `Expiration`, by calling STS again |
+
+On each refresh the SDK re-reads the token file, so it picks up the kubelet's fresh JWT. The chain keeps going as long as the pod runs.
+
+#### Gotchas
+
+- Your code must use the SDK's default credential chain. If you hardcode keys or set `AWS_ACCESS_KEY_ID`, they take precedence and bypass all of this.
+- The webhook only acts at creation. If you add the annotation after pods exist, restart them.
+- `AWS_ROLE_ARN` and the token path are configuration, not secrets. The only credentials are the JWT and the STS credentials, and both are time-limited.
+- STS checks only the signature and claims (`iss`, `aud`, `sub`, `exp`). It does not ask the cluster whether the pod still exists, so a copied JWT keeps working until its own `exp`, even after the pod is deleted.
+
 ### Stage 0: raw Kubernetes Secrets
 
 ```yaml
@@ -540,6 +629,52 @@ spec:
 
 This is strictly better than stage 1 because the source of truth and the audit trail move to a system built for it — Vault logs every secret access with identity attribution, supports revocation of a single lease without touching others, and secrets rotate automatically without a deploy. The synced `Secret` object in Kubernetes is still subject to the same etcd/RBAC exposure as stage 0/1 — ESO does not remove that surface, it removes the "static long-lived credential" problem underneath it.
 
+**Example: AWS Parameter Store (SSM) as the backend.** The fetcher is the ESO controller, not your app pod, and it authenticates to AWS using the IRSA mechanism from the pre-read (its own ServiceAccount annotated with an IAM role):
+
+```yaml
+apiVersion: external-secrets.io/v1beta1
+kind: ClusterSecretStore
+metadata:
+  name: aws-parameter-store
+spec:
+  provider:
+    aws:
+      service: ParameterStore
+      region: ap-south-1
+      auth:
+        jwt:
+          serviceAccountRef:
+            name: external-secrets        # SA annotated with an IAM role (IRSA)
+            namespace: external-secrets
+---
+apiVersion: external-secrets.io/v1beta1
+kind: ExternalSecret
+metadata:
+  name: db-creds
+  namespace: payments
+spec:
+  refreshInterval: 15m
+  secretStoreRef:
+    name: aws-parameter-store
+    kind: ClusterSecretStore
+  target:
+    name: db-creds
+  data:
+  - secretKey: password
+    remoteRef:
+      key: /payments/db/password          # the parameter name; `property` is only needed if the value is JSON
+```
+
+1. The ESO controller calls SSM `GetParameter` (with decryption for a `SecureString`) using its IRSA credentials. The IAM role needs `ssm:GetParameter` on that parameter and `kms:Decrypt` on its KMS key.
+2. ESO writes the value into the Kubernetes Secret `db-creds` in `payments`.
+3. Your pod consumes that Secret as usual (`secretKeyRef`/`envFrom`, or a volume mount).
+
+How often: ESO calls SSM once per ExternalSecret every `refreshInterval` (15m above; `0` means fetch once). A changed parameter reaches the Secret within one interval, then the pod:
+- **Env vars:** fixed at container start, so the pod needs a restart (or a tool like Reloader) to see the new value.
+- **Mounted Secret volume:** the files update within about a minute of the Secret changing (kubelet sync), except `subPath` mounts, which never update.
+
+Worst-case staleness is `refreshInterval` plus the kubelet sync delay. Keep the interval long enough that many ExternalSecrets don't hit the SSM `GetParameter` rate limit. An alternative that skips the Secret object is the Secrets Store CSI Driver with the AWS provider, which mounts the parameter straight into the pod as a file and re-reads it on its own poll interval (default 2m when rotation is enabled).
+
 ### Stage 3: short-lived tokens / workload identity — the actual end state
 
 IRSA (EKS), Workload Identity (GKE), Azure AD Workload Identity all do the same thing: the pod's ServiceAccount token (a projected, audience-bound, auto-rotating JWT — not a static long-lived SA token) is federated with the cloud IAM provider. The pod exchanges its Kubernetes SA token for short-lived cloud credentials (an AWS STS `AssumeRoleWithWebIdentity` call, e.g.), with no long-lived secret stored anywhere — not in etcd, not in Vault, not in an env var.
@@ -567,7 +702,13 @@ spec:
         # no AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY anywhere
 ```
 
-The kubelet projects a token bound to the AWS OIDC audience (`eks.amazonaws.com/serviceaccount`), the AWS SDK inside the pod automatically discovers and exchanges it via the mounted token path (`AWS_WEB_IDENTITY_TOKEN_FILE`), and credentials expire on the order of an hour and rotate transparently. This is the best end state because there is no secret to steal in the first place — an attacker with a shell in the pod gets credentials valid only as long as the pod lives and scoped only to the IAM role attached to that one ServiceAccount, not a static key usable indefinitely from anywhere. Each stage up this ladder removes a category of standing risk: base64 → encrypted at rest → externally managed and rotated → no long-lived secret material at all.
+The kubelet projects a token bound to the audience `sts.amazonaws.com`, the AWS SDK inside the pod automatically discovers and exchanges it via the mounted token path (`AWS_WEB_IDENTITY_TOKEN_FILE`), and credentials expire on the order of an hour and rotate transparently (full flow in the pre-read above). This is the best end state because there is no standing secret to steal in the first place. An attacker with a shell in the pod can read the token file and exchange it, but what they get is time-limited (STS credentials about an hour, the JWT itself until its own expiry) and scoped only to the IAM role attached to that one ServiceAccount, not a static key usable indefinitely from anywhere. Keep that role least-privilege and pinned to one ServiceAccount through the `sub` condition.
+
+**Fetching Parameter Store values straight from the pod (no Secret object).** With the IRSA credentials from the pre-read, the app can call SSM `GetParameter` itself via the SDK, with the role granted `ssm:GetParameter` and `kms:Decrypt`. Nothing is written to etcd, so the Stage 0/1/2 etcd and RBAC exposure on the synced `Secret` disappears. Frequency is whatever your code decides: typically once at startup, or on a cache TTL (for example re-fetch every 5 to 15 minutes) if the value can change while running. A static secret such as an HMAC key is usually fetched once at startup and held in memory.
+
+What Stage 3 removes is the long-lived credential used to authenticate to the cloud. Secrets that are application data (an HMAC key for hashing a column, a third-party API key) still exist and must stay stable. They sit in a secret manager or KMS, and the pod reaches them with its workload identity instead of a stored bootstrap credential.
+
+Each stage up this ladder removes a category of standing risk: base64 → encrypted at rest → externally managed and rotated → no long-lived cloud credential in the cluster at all.
 
 ## 6. Image supply chain security
 
@@ -717,6 +858,12 @@ rules: []   # populated automatically from matching ClusterRoles
 Any ClusterRole later created (by anyone, including a helm chart, an operator's CRD installation, or a compromised deploy pipeline) carrying that same label gets folded into `monitoring-aggregate`'s effective rule set automatically, with no further review of the aggregate role itself. If `monitoring-aggregate` is bound somewhere broadly (a common pattern for giving an observability stack cluster-wide read access), a rogue ClusterRole with the matching label — installed by a compromised chart dependency, say — silently grants itself whatever the aggregate is bound to. Treat aggregation labels as a security-relevant string, review anything that adds them, and never use a generic/guessable label like `rbac-aggregate: "true"` that other charts might reuse by coincidence.
 
 ## 8. Audit logging
+
+### Where audit logs come from
+
+The `kube-apiserver` itself creates the audit log, as a side effect of handling each request sent to it by any caller (`kubectl`, controllers, the scheduler, kubelets, or pods using their ServiceAccount token). Nothing is sent to it for logging, and your application code is not involved. Which requests are recorded, and in how much detail, is decided by the audit policy file (`--audit-policy-file`). Events are stored file-based on the control-plane node, as JSON lines at `--audit-log-path`, or sent to an external webhook backend. They are not stored in etcd, which holds only cluster state.
+
+A request can produce an event at each stage (`RequestReceived`, `ResponseStarted` for long-running calls like `watch`/`exec`, `ResponseComplete`, `Panic`); `omitStages: ["RequestReceived"]` is commonly set so a normal request yields one event. Rejected requests (`403`, admission denials) are logged too. To keep logs beyond the node's disk, ship the file with a log agent (Fluent Bit, Promtail, etc.). On managed clusters the provider does this (EKS sends the "audit" control-plane log type to CloudWatch; GKE uses Cloud Audit Logs). Application logs (stdout/stderr) are a separate thing, written by the container runtime on each node.
 
 ### Levels and the volume tradeoff
 
