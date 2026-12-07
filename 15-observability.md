@@ -22,9 +22,15 @@ The rule that falls out of this: metrics tell you something is wrong and roughly
 
 ## 2. Metrics pipeline deep dive
 
-### 2.1 metrics-server
+### 2.1 metrics-server (cluster level: 1 per cluster)
 
-`metrics-server` is **not** a monitoring system. It's an in-memory aggregator with zero persistence and zero history. It scrapes every kubelet's `/metrics/resource` endpoint (older versions used `/stats/summary`) every ~60 seconds (`--kubelet-request-timeout`, `--metric-resolution` flags), holds the latest data point per pod/node in memory, and exposes it via the Kubernetes **aggregated API** at `metrics.k8s.io/v1beta1`.
+`metrics-server` is **not** a monitoring system. It's an in-memory aggregator with zero persistence and zero history. It runs as a single cluster-wide Deployment in `kube-system` (usually 1 replica, or 2 for HA), not one per node. The `/metrics/resource` endpoint it reads is **not** its own: it is served by each node's kubelet (`https://<node-ip>:10250/metrics/resource`, built from the kubelet's embedded cAdvisor data; older versions used `/stats/summary`), so there is one such endpoint per node. Every ~60 seconds (`--metric-resolution` flag) the one metrics-server instance loops over all nodes and scrapes each kubelet, holds the latest data point per pod/node in memory, and exposes it via the Kubernetes **aggregated API** at `metrics.k8s.io/v1beta1`.
+
+```
+node-1 kubelet :10250/metrics/resource ─┐
+node-2 kubelet :10250/metrics/resource ─┼─> metrics-server (1 Deployment) -> metrics.k8s.io -> kubectl top, HPA
+node-3 kubelet :10250/metrics/resource ─┘
+```
 
 Consumers:
 - `kubectl top nodes` / `kubectl top pods` — reads directly from this API.
@@ -40,7 +46,7 @@ kubectl top nodes
 
 If it never recovers, the usual cause is metrics-server can't reach kubelet's HTTPS endpoint (cert SAN mismatch, or the pod lacks `hostNetwork`/correct CA bundle) — check for `x509` errors in the metrics-server log.
 
-### 2.2 Prometheus
+### 2.2 Prometheus (cluster level: 1 per cluster, or an HA pair)
 
 Prometheus is fundamentally a **pull-based** time series database with real retention. Instead of processes pushing metrics somewhere, Prometheus scrapes HTTP `/metrics` endpoints on a schedule and stores every sample on local disk (default 15 days retention, configurable, or shipped via `remote_write` to long-term storage like Thanos/Mimir/Cortex).
 
@@ -71,7 +77,7 @@ scrape_configs:
 
 This is a fundamentally different tool from metrics-server: it has actual history (you can query "what was CPU usage 6 hours ago"), supports arbitrary custom application metrics (not just cpu/memory), and its query language (PromQL) lets you do rates, aggregations, joins across metrics. metrics-server cannot do any of that — it is deliberately minimal because its only job is to feed `kubectl top` and HPA cheaply.
 
-### 2.3 kube-state-metrics — object state, not resource usage
+### 2.3 kube-state-metrics — object state, not resource usage (cluster level: 1 per cluster)
 
 This is the single most confused exporter for engineers new to K8s observability, so get this straight: **kube-state-metrics (KSM) talks to the kube-apiserver, not the kubelet, not cAdvisor.** It watches K8s object state (via list-watch, same as a controller) and turns object *fields* directly into metrics. It has no idea how much CPU a container is actually burning — it only knows what the API server's stored object says.
 
@@ -91,7 +97,7 @@ kube_persistentvolumeclaim_status_phase{claim="data-pg-0", phase="Pending"} 1
 
 If a pod is stuck in `Pending` because there's no node with enough allocatable CPU, KSM is what tells you that (`kube_pod_status_phase{phase="Pending"}` plus `kube_pod_status_unschedulable`) — cAdvisor/node-exporter have nothing to say here since the pod's container never started. Conversely, if you want to know "which container was OOMKilled and when," `kube_pod_container_status_last_terminated_reason` combined with `kube_pod_container_status_restarts_total` is your primary signal, because the Linux OOM killer event itself isn't a Prometheus metric anywhere else by default — KSM surfaces it because the API server records the termination reason in pod status.
 
-### 2.4 cAdvisor — container resource usage
+### 2.4 cAdvisor — container resource usage (node level: 1 per node, inside the kubelet; reports per container)
 
 cAdvisor is built directly into the kubelet binary (as a library, not a separate process, since K8s 1.12+) and exposes container-level resource metrics scraped at `https://<node>:10250/metrics/cadvisor`. This is real usage data pulled from Linux cgroups — actual CPU time consumed, actual memory pages resident, actual filesystem bytes used per container.
 
@@ -104,7 +110,7 @@ container_cpu_cfs_throttled_periods_total{pod="...", container="app"} 812
 
 cAdvisor knows nothing about Deployments, ReplicaSets, or pod phase — it only knows cgroups on the node it runs on. It cannot tell you a pod is Pending (it never ran there) and it doesn't know "desired replica count." That's KSM's job.
 
-### 2.5 node-exporter — host/OS-level metrics
+### 2.5 node-exporter — host/OS-level metrics (node level: 1 per node, as a DaemonSet)
 
 node-exporter runs as a DaemonSet and exposes metrics about the underlying Linux host that cAdvisor does not — because cAdvisor's scope is cgroups/containers, not the whole machine.
 
@@ -177,7 +183,7 @@ container_spec_memory_limit_bytes{container!=""}
 
 ### 3.3 CPU throttling — the graph lies
 
-This is the gap that separates senior from junior debugging almost every time. A CPU usage graph can show a container comfortably under its CPU limit — say averaging 60% of its 500m limit — while the container is *still being throttled* and suffering real added latency. Here's why: the kernel's CFS (Completely Fair Scheduler) bandwidth controller enforces the CPU limit in fixed **100ms accounting periods** (`cfs_period_us`, default 100000). If your container's limit is 500m (0.5 cores), it gets 50ms of CPU time to spend within each 100ms period. If your workload is bursty — say it needs to do a burst of parallel work for 30ms out of every 100ms window, but that burst wants 3 cores' worth of parallel threads for those 30ms — it can blow through its 50ms allowance in the first 15ms of the period and then sit throttled, unable to run at all, for the remaining 85ms, even though its *average* usage over a full second looks like nothing to worry about. Averaging over 1s or 5s completely hides this 100ms-granularity bursting.
+This is the gap that separates senior from junior debugging almost every time. A CPU usage graph can show a container comfortably under its CPU limit — say averaging 60% of its 500m limit — while the container is *still being throttled* and suffering real added latency. Here's why: the kernel's CFS (Completely Fair Scheduler) bandwidth controller enforces the CPU limit in fixed **100ms accounting periods** (`cfs_period_us`, default 100000). If your container's limit is 500m (0.5 cores), it gets 50ms of CPU time to spend within each 100ms period. If your workload is bursty — say it needs to do a burst of parallel work for 30ms out of every 100ms window, but that burst wants 3 cores' worth of parallel threads for those 30ms — it can blow through its 50ms allowance in the first 17ms of the period and then sit throttled, unable to run at all, for the remaining 83ms, even though its *average* usage over a full second looks like nothing to worry about. Averaging over 1s or 5s completely hides this 100ms-granularity bursting.
 
 The two counters to compare:
 
@@ -233,6 +239,28 @@ CPU throttling:
         annotations:
           summary: "{{ $labels.pod }}/{{ $labels.container }} throttled {{ $value | humanizePercentage }} of periods"
           description: "This container is CPU throttled in over 25% of CFS periods. Average CPU usage graphs will look fine; latency is still degraded. Consider raising cpu limit or reducing concurrency."
+```
+
+### 3.5 Why the alerts filter on `container!="", container!="POD"`
+
+cAdvisor reports the same usage at several levels, and the `container` label tells them apart. The two matchers drop every series that isn't a real application container:
+
+| Series | `container` label | What it is |
+|---|---|---|
+| Your app container | `app` | the one you want |
+| Pod-level cgroup | `""` (empty) | the sum of all containers in the pod |
+| Node-level cgroups (`/`, `kubepods`, system slices) | `""` (empty) | aggregates for the whole node or QoS class |
+| Pause (sandbox) container | `POD` | the placeholder that holds the pod's network namespace |
+
+- `container!=""` removes the pod-level and node-level aggregates. Without it, a sum or alert counts the pod once through its aggregate series and again through each container.
+- `container!="POD"` removes the pause container, which does no work and has no memory limit. On containerd-based clusters its series is often not exposed at all, so the filter is harmless there and still needed on other runtimes.
+
+The limit matters most for memory alerts: a series with no limit reports `container_spec_memory_limit_bytes = 0`, and `working_set / 0` is `+Inf`, which is greater than any threshold and fires falsely. Aggregate series and the pause container have a limit of 0, and so does any real container with no memory limit set. Guard the division so only limited containers are evaluated:
+
+```promql
+container_memory_working_set_bytes{container!="", container!="POD"}
+  / (container_spec_memory_limit_bytes{container!="", container!="POD"} > 0)
+  > 0.85
 ```
 
 ## 4. Custom Metrics API and External Metrics API
