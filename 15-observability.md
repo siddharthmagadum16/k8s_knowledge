@@ -435,7 +435,14 @@ traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01
 
 Zipkin's older **B3** propagation format (`X-B3-TraceId`, `X-B3-SpanId`, `X-B3-ParentSpanId`, `X-B3-Sampled`, or the single-header `b3` variant) is still common in systems that predate W3C standardization or use Zipkin-native tooling; OTel SDKs can be configured to emit and accept either.
 
-Service mesh sidecars (Istio's Envoy proxy, Linkerd's proxy) sit in the data path for every inbound/outbound call and **can** automatically propagate an existing `traceparent` header end to end, and can even generate their own spans representing the network hop (proxy-to-proxy latency, TLS handshake time, retries the mesh itself performed). This is genuinely useful — you get network-level spans without touching app code. But there's a hard limit: **the mesh cannot see inside your process.** It has no idea that your handler spent 200ms doing a database query, calling a cache, and running business logic before responding — from the mesh's point of view that's one opaque span "time spent waiting for a response from this pod." If you don't instrument your own code (auto or manual), your traces will show accurate network-hop timing between services but a black box for everything that happens inside each service. Teams sometimes deploy Istio, expect end-to-end traces "for free," and are surprised when the trace shows 3 seconds unaccounted for inside a single service span with nothing underneath it — the mesh did its part; the app was never instrumented.
+A service mesh sidecar is a proxy container (Istio's Envoy, Linkerd's proxy) injected automatically into every application pod. It shares the pod's network namespace, and all inbound and outbound traffic of the app is redirected through it, so it sits in the data path for every call. From there it can generate its own spans for each network hop (proxy-to-proxy latency, TLS handshake time, retries the mesh itself performed). This is genuinely useful — you get network-level spans without touching app code.
+
+There are two hard limits:
+
+- **The mesh cannot link an inbound request to the outbound calls your app makes while handling it.** The proxy sees them as two unrelated connections. **Your app must copy the trace headers (`traceparent`, or the B3 headers) from the incoming request onto its outgoing calls**; OTel instrumentation does this for you. Without it, the mesh produces disconnected single-hop traces instead of one end-to-end trace.
+- **The mesh cannot see inside your process.** It has no idea that your handler spent 200ms doing a database query, calling a cache, and running business logic before responding — from the mesh's point of view that's one opaque span "time spent waiting for a response from this pod."
+
+If you don't instrument your own code (auto or manual), your traces will show accurate network-hop timing between services but a black box for everything that happens inside each service, and the hops may not even join into one trace. Teams sometimes deploy Istio, expect end-to-end traces "for free," and are surprised when the trace shows 3 seconds unaccounted for inside a single service span with nothing underneath it, or when each service's spans show up as separate traces — the mesh did its part; the app was never instrumented.
 
 ## 7. SLOs, SLIs, and alerting on symptoms not causes
 
@@ -458,13 +465,53 @@ sum(rate(http_requests_total{service="checkout-service"}[5m]))
 
 An **SLO** sets a target on that SLI: "99.9% of requests over 28 days meet the SLI." That gives you an **error budget**: 0.1% of requests over 28 days are allowed to fail the SLI before you've burned the whole budget. If your traffic is ~10M requests/day, 0.1% over 28 days is roughly 280,000 "bad" request-equivalents you can spend before you've blown the SLO for the period — burn it too fast and you should be freezing risky deploys, not shipping more features.
 
-**Burn rate alerting** (the Google SRE workbook multi-window multi-burn-rate approach) is the practical alerting mechanism built on top of an error budget. The idea: alert with high urgency when you're burning the budget fast enough to exhaust it in hours, and alert with lower urgency when you're burning it slowly enough that it'll take days — using two time windows per severity to avoid both false positives (a 2-minute blip) and false negatives (a slow leak that a short window never crosses threshold on).
+**Burn rate alerting** (the Google SRE workbook multi-window multi-burn-rate approach) is the practical alerting mechanism built on top of an error budget. The idea: alert with high urgency when you're burning the budget fast enough to exhaust it within about two days, and alert with lower urgency when you're burning it slowly enough that it'll take about five days — using two time windows per severity to avoid both false positives (a 2-minute blip) and false negatives (a slow leak that a short window never crosses threshold on).
+
+The burn-rate metrics the alerts use are not emitted by the app or any exporter. They are Prometheus **recording rules**: Prometheus evaluates the expression every `evaluation_interval` (default 1m) and stores the result as a new time series. The only thing the app emits is the raw `http_requests_total`. Burn rate = (error ratio over the window) ÷ (error budget), and the error budget is `1 - SLO`, which is `0.001` for a 99.9% SLO:
+
+```yaml
+groups:
+  - name: checkout-slo-recording
+    rules:
+      - record: checkout_error_budget_burn_rate_5m
+        expr: |
+          (
+            sum(rate(http_requests_total{service="checkout-service", status=~"5.."}[5m]))
+            /
+            sum(rate(http_requests_total{service="checkout-service"}[5m]))
+          ) / (1 - 0.999)
+      - record: checkout_error_budget_burn_rate_30m
+        expr: |
+          (
+            sum(rate(http_requests_total{service="checkout-service", status=~"5.."}[30m]))
+            /
+            sum(rate(http_requests_total{service="checkout-service"}[30m]))
+          ) / (1 - 0.999)
+      - record: checkout_error_budget_burn_rate_1h
+        expr: |
+          (
+            sum(rate(http_requests_total{service="checkout-service", status=~"5.."}[1h]))
+            /
+            sum(rate(http_requests_total{service="checkout-service"}[1h]))
+          ) / (1 - 0.999)
+      - record: checkout_error_budget_burn_rate_6h
+        expr: |
+          (
+            sum(rate(http_requests_total{service="checkout-service", status=~"5.."}[6h]))
+            /
+            sum(rate(http_requests_total{service="checkout-service"}[6h]))
+          ) / (1 - 0.999)
+```
+
+How to read the value: a burn rate of 1 spends the budget at exactly the sustainable pace (it runs out at the end of the SLO window), and 5% of requests failing against a 0.1% budget gives a burn rate of 50. Time to exhaust the budget = SLO window ÷ burn rate. These rules cover only the availability part of the SLI (5xx); a latency SLI is handled the same way by counting requests slower than 300ms as bad events. Tools like Sloth or Pyrra generate these rules from an SLO definition. If there are no 5xx responses at all, the numerator has no series and the result is empty rather than 0, which is fine for alerting but leaves gaps in graphs.
+
+The alerts built on them:
 
 ```yaml
 groups:
   - name: checkout-slo-burn-rate
     rules:
-      # fast burn: would exhaust a 30-day budget in ~2 hours if sustained
+      # fast burn: 14.4x burns 2% of a 30-day budget in 1 hour; would exhaust it in ~50 hours (about 2 days) if sustained
       # requires both a 5m AND a 1h window to both show high burn rate (reduces flapping)
       - alert: CheckoutSLOFastBurn
         expr: |
@@ -476,9 +523,9 @@ groups:
         labels:
           severity: page
         annotations:
-          summary: "checkout-service burning error budget 14.4x normal rate - budget exhausted in ~2h if sustained"
+          summary: "checkout-service burning error budget 14.4x normal rate - budget exhausted in ~2 days if sustained"
 
-      # slow burn: would exhaust the budget in ~3 days if sustained
+      # slow burn: 6x burns 5% of a 30-day budget in 6 hours; would exhaust it in ~120 hours (5 days) if sustained
       - alert: CheckoutSLOSlowBurn
         expr: |
           (
@@ -489,10 +536,10 @@ groups:
         labels:
           severity: ticket
         annotations:
-          summary: "checkout-service burning error budget 6x normal rate - budget exhausted in ~3d if sustained, investigate during business hours"
+          summary: "checkout-service burning error budget 6x normal rate - budget exhausted in ~5d if sustained, investigate during business hours"
 ```
 
-(`checkout_error_budget_burn_rate_5m` etc. would be recording rules precomputing `(1 - SLI) / (1 - SLO)` over each window — the constants 14.4 and 6 come directly from the SRE workbook's standard table for a 30-day, 99.9% SLO with 2%/5% budget consumption targets.)
+(`checkout_error_budget_burn_rate_5m` etc. are the recording rules defined above, each precomputing `(1 - SLI) / (1 - SLO)` over its window — the constants 14.4 and 6 come directly from the SRE workbook's standard table for a 30-day, 99.9% SLO with 2%/5% budget consumption targets: 14.4 × 1h ÷ 720h = 2%, and 6 × 6h ÷ 720h = 5%. The SLI definition at the top of this section uses a 28-day window; the 14.4 and 6 constants assume 30 days, so for a 28-day SLO recompute them, since time to exhaust scales with the window.)
 
 The core principle this all serves: **alert on symptoms the user experiences, not on internal causes.** A pod restarting, a node's CPU at 90%, a single replica being briefly unavailable — these are *possible causes* of a symptom, and pods restart routinely as a completely normal, self-healing part of how Kubernetes operates (rolling deploys, a node draining, a liveness probe catching a transient hang). None of that is inherently harmful to a user, and none of it is actionable at 3am beyond "go look at the dashboard" which the burn-rate alert already tells you to do only when it actually matters.
 
