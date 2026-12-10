@@ -196,6 +196,7 @@ spec:
 
 - **`scaleDown.stabilizationWindowSeconds: 300`** (the default) — before scaling down, the controller looks back over the last 300 seconds of computed "desired replica" recommendations and takes the **maximum** value seen in that window, not the current value. So if utilization was high 2 minutes ago and just dropped, HPA still won't scale down for up to 5 more minutes. This exists specifically to prevent flapping: a traffic dip that's actually a brief lull (e.g. a batch job finishing, or a momentary dip in the middle of a diurnal peak) shouldn't trigger a scale-down immediately followed by a scale-up 60 seconds later, which would cause pod churn, cold-start latency, and connection resets.
 - **`scaleUp` default stabilization is 0s** — the API server default (`behavior.scaleUp.stabilizationWindowSeconds` unset defaults to 0) means HPA reacts to load spikes as fast as the metrics pipeline allows (bounded by sync period + metrics latency, typically 15-30s), because under-provisioning during a spike costs you 5xx errors and latency SLO burn, while over-provisioning briefly just costs a little money. The asymmetry is intentional: **fail toward more capacity, not less.**
+ **behavior**: says how fast it may scale. It says nothing about when to scale.
 
 ### Behavior policies in detail
 
@@ -206,6 +207,12 @@ Each `policies` entry says "at most this much change, over this time window":
 - `selectPolicy: Max` (used for scale-up above) — when multiple policies are listed, take whichever produces the *largest* change — be aggressive, reach `maxReplicas` fast if needed.
 - `selectPolicy: Min` (used for scale-down above) — take whichever policy produces the *smallest* change — be conservative, ratchet down slowly.
 - `selectPolicy: Disabled` — turns off scaling in that direction entirely (used to build a "scale up only, never scale down automatically" HPA for something you want to manually shed capacity from).
+
+How the policies are applied:
+- **Policies never trigger scaling.** The metric in `spec.metrics` (here CPU above the 50% target) decides *whether* to scale and to how many replicas. The policies only cap how big a single step may be.
+- **All policies are checked together** at each HPA evaluation (every 15s by default), each producing a cap; `selectPolicy` picks one, and the HPA makes one scale operation up to that cap.
+- **`periodSeconds` is a lookback window, not a delay or a timer.** Each policy counts what was already added or removed within its own window and allows only the remaining budget, so it is not an on/off switch. With "+4 pods per 60s", having added 3 pods 20s ago leaves room for 1 more; a change older than the window is forgotten and the full allowance returns. The first scale-up after a quiet period is not delayed at all.
+- **Different periods per policy are fine.** The shorter-window policy renews its allowance sooner, so it allows frequent small steps; the longer-window one allows bigger jumps that renew less often. A period under the 15s evaluation interval gives no practical benefit, and the maximum is 1800s.
 
 The config above limits scale-down to at most 10% of pods per 60 seconds — with 40 replicas running, at most 4 pods are removed per minute even if the metric says "you could go all the way down to 4 replicas immediately." This gives connection draining, load balancer deregistration, and any client-side retries time to settle between each decrement, rather than yanking 36 pods at once.
 
